@@ -1,0 +1,15 @@
+.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+
+# Rendered Quarto output (regenerated on render)
+*.html
+*_files/
+.quarto/
+*.log
+report/*.pdf
+report/*.tex
+
+# Raw data kept local; data/data_clean is committed
+data/data_original/

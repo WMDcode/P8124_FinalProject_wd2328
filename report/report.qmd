@@ -1,0 +1,34 @@
+---
+title: "Final Project"
+author: "William Donovan"
+format:
+  pdf:
+    number-sections: true
+    # Once you have the course LaTeX template, point to it here, e.g.:
+    # template-partials: [template/before-body.tex]
+    # include-in-header: template/preamble.tex
+bibliography: references.bib
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+library(tidyverse)
+library(here)
+# Read saved results only; do not refit models here.
+# fit <- readRDS(here("output/models/name.rds"))
+```
+
+# Introduction
+
+# Data
+
+# Methods
+
+# Results
+
+# Discussion
+
+# References {.unnumbered}
