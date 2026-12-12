@@ -12,6 +12,8 @@ execute:
 ```{r}
 library(tidyverse)
 library(here)
+library(pcalg)
+library(DiagrammeR)
 source(here::here("R/load_data.R"))
 
 set.seed(8124)
@@ -20,15 +22,38 @@ set.seed(8124)
 ## Data
 
 ```{r}
-data_timeseries <- load_timeseries()
+data_fmri <- load_fmri()
 data_phenotype <- load_phenotype()
 data_labels <- load_labels()
 ```
 
 ## Analysis
 
+Converting the fMRI timeseries data into Z-scores and calculating the correlation matrix for each patient.
 ```{r}
+data_fmri_z <- data_fmri |>
+  group_by(patient) |>
+  mutate(across(starts_with("roi_"), ~ as.numeric(scale(.x)))) |>
+  ungroup()
+```
 
+```{r}
+X_case <- data_fmri_z |>
+  left_join(select(data_phenotype, patient, dx_group), by = "patient") |>
+  #filter(dx_group == "case") |>
+  filter(patient == "50642") |>
+  select(starts_with("roi_")) |>
+  as.matrix()
+
+suff_case <- list(C = cor(X_case), n = nrow(X_case))
+
+pc_case <- pc(
+  suffStat = suff_case,
+  indepTest = gaussCItest,
+  alpha = 0.01,
+  labels = colnames(X_case),
+  skel.method = "stable.fast",
+)
 ```
 
 ## Save outputs
