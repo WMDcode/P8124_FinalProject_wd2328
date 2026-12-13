@@ -10,22 +10,61 @@ execute:
 ## Setup
 
 ```{r}
+# Load libraries and source functions
 library(tidyverse)
 library(here)
+library(gtsummary)
 library(pcalg)
+library(huge)
 library(DiagrammeR)
 source(here::here("R/load_data.R"))
+```
 
-set.seed(8124)
+```{r}
+# Create seed using the last 4 digits of  Columbia UNI (wd2328)
+seed <- 2328
+```
+```{r}
+# Set seed
+set.seed(seed)
 ```
 
 ## Data
 
 ```{r}
+# Load data using the functions defined in R/load_data.R
 data_fmri <- load_fmri()
 data_phenotype <- load_phenotype()
 data_labels <- load_labels()
 ```
+
+```{r}
+# Combine data and label for Table 1 summary statistics
+data_table1 <- data_fmri |>
+  group_by(patient) |>
+  summarise(observations = n(), .groups = "drop") |>
+  left_join(data_phenotype, by = "patient")
+
+label(data_table1$observations) <- "Number of fMRI observations"
+label(data_table1$age_at_scan) <- "Age at scan"
+label(data_table1$sex) <- "Sex"
+label(data_table1$handedness_category) <- "Handedness category"
+```
+
+```{r}
+# Table 1 summary statistics
+tbl1 <- data_table1 |>
+  tbl_summary(
+    by = dx_group,
+    missing = "no",
+    include = c(observations, age_at_scan, sex, handedness_category)
+  ) |>
+  add_overall() |>
+  bold_labels()
+
+tbl1
+```
+
 
 ## Analysis
 
@@ -35,6 +74,111 @@ data_fmri_z <- data_fmri |>
   group_by(patient) |>
   mutate(across(starts_with("roi_"), ~ as.numeric(scale(.x)))) |>
   ungroup()
+```
+
+```{r}
+# Glasso using huge package
+set.seed(seed)
+
+X_50642 <- data_fmri_z |>
+  filter(patient == "50642") |>
+  select(starts_with("roi_")) |>
+  as.matrix()
+
+# Fit the glasso path over a grid of penalties (lambda)
+glasso_path_50642 <- huge(
+  X_50642,
+  method = "glasso",
+  nlambda = 30,
+  lambda.min.ratio = 0.05,
+  verbose = FALSE
+)
+
+# Pick lambda by StARS
+# This selects the optimal penalty parameter (lambda) for the glasso model by producing graphs on 20 subsamples of the data for each lambda value and selecting the lambda which produces the densest graph that meets a stability threshold (stars.thresh = 0.05).
+glasso_50642 <- huge.select(
+  glasso_path_50642,
+  criterion = "stars",
+  stars.thresh = 0.05,
+  rep.num = 20,
+  verbose = FALSE
+)
+
+glasso_50642$opt.lambda # selected penalty
+sum(glasso_50642$refit) / 2 # number of edges
+adj_50642 <- as.matrix(glasso_50642$refit) # 160 x 160 adjacency
+dimnames(adj_50642) <- list(colnames(X_50642), colnames(X_50642))
+```
+
+```{r}
+# Plot the selected graph
+huge.plot(glasso_50642$refit)
+```
+
+```{r}
+fit_glasso <- function(X) {
+  # Function to fit glasso model for a given patient fMRI data matrix X (observations x ROIs)
+
+  # Fit glasso over a grid of penalties (lambda)
+  glasso_path <- huge(
+    X,
+    method = "glasso",
+    nlambda = 30,
+    lambda.min.ratio = 0.05,
+    verbose = FALSE
+  )
+
+  # Pick lambda by StARS
+  # This selects the optimal penalty parameter (lambda) for the glasso model by producing graphs on 20 subsamples of the data for each lambda value and selecting the lambda which produces the densest graph that meets a stability threshold of 0.05.
+  glasso <- huge.select(
+    glasso_path,
+    criterion = "stars",
+    stars.thresh = 0.05,
+    rep.num = 20,
+    verbose = FALSE
+  )
+
+  return(glasso)
+}
+
+models_glasso <- list()
+
+# Fit glasso model for each patient and store in a list
+for (patient_id in unique(data_fmri_z$patient)) {
+  X_patient <- data_fmri_z |>
+    filter(patient == patient_id) |>
+    select(starts_with("roi_")) |>
+    as.matrix()
+
+  glasso_patient <- fit_glasso(X_patient)
+  models_glasso[[patient_id]] <- glasso_patient
+}
+```
+
+```{r}
+# Divide the models into cases and controls
+models_glasso_cases <- models_glasso[unique(data_phenotype$patient[
+  data_phenotype$dx_group == "case"
+])]
+models_glasso_controls <- models_glasso[unique(data_phenotype$patient[
+  data_phenotype$dx_group == "control"
+])]
+
+# Create consensus graphs for cases and controls by averaging the adjacency matrices across patients in each group and thresholding at 0.5 to create a binary adjacency matrix.
+model_case_glasso <- reduce(
+  lapply(models_glasso_cases, function(x) x$refit),
+  `+`
+)
+model_control_glasso <- reduce(
+  lapply(models_glasso_controls, function(x) x$refit),
+  `+`
+)
+
+freq_case <- model_case_glasso / length(models_glasso_cases)
+freq_control <- model_control_glasso / length(models_glasso_controls)
+
+consensus_case <- ifelse(freq_case > 0.5, 1, 0)
+consensus_control <- ifelse(freq_control > 0.5, 1, 0)
 ```
 
 ```{r}
@@ -52,7 +196,7 @@ pc_case <- pc(
   indepTest = gaussCItest,
   alpha = 0.01,
   labels = colnames(X_case),
-  skel.method = "stable.fast",
+  skel.method = "stable.fast"
 )
 ```
 
