@@ -14,19 +14,26 @@ execute:
 library(tidyverse)
 library(here)
 library(gtsummary)
-library(pcalg)
 library(huge)
-library(DiagrammeR)
+library(glmnet)
+library(caret)
+library(pROC)
 source(here::here("R/load_data.R"))
 ```
 
 ```{r}
-# Create seed using the last 4 digits of  Columbia UNI (wd2328)
+# Seed using the last 4 digits of Columbia UNI (wd2328)
 seed <- 2328
-```
-```{r}
-# Set seed
 set.seed(seed)
+```
+
+```{r}
+# Colors for the three feature sets used in all plots
+model_colors <- c(
+  "Glasso (StARS)" = "steelblue",
+  "Glasso (fixed density)" = "firebrick",
+  "Correlation" = "mediumseagreen"
+)
 ```
 
 ## Data
@@ -39,25 +46,19 @@ data_labels <- load_labels()
 ```
 
 ```{r}
-# Combine data and label for Table 1 summary statistics
-data_table1 <- data_fmri |>
-  group_by(patient) |>
-  summarise(observations = n(), .groups = "drop") |>
-  left_join(data_phenotype, by = "patient")
-
-label(data_table1$observations) <- "Number of fMRI observations"
-label(data_table1$age_at_scan) <- "Age at scan"
-label(data_table1$sex) <- "Sex"
-label(data_table1$handedness_category) <- "Handedness category"
-```
-
-```{r}
-# Table 1 summary statistics
-tbl1 <- data_table1 |>
+# Table 1: number of fMRI observations, age and sex by diagnosis group
+tbl1 <- data_fmri |>
+  count(patient, name = "observations") |>
+  left_join(data_phenotype, by = "patient") |>
   tbl_summary(
     by = dx_group,
     missing = "no",
-    include = c(observations, age_at_scan, sex, handedness_category)
+    include = c(observations, age_at_scan, sex),
+    label = list(
+      observations ~ "Number of fMRI observations",
+      age_at_scan ~ "Age at scan",
+      sex ~ "Sex"
+    )
   ) |>
   add_overall() |>
   bold_labels()
@@ -66,60 +67,21 @@ tbl1
 ```
 
 
-## Analysis
+## Glasso Graphs
 
-Converting the fMRI timeseries data into Z-scores and calculating the correlation matrix for each patient.
 ```{r}
+# Z-score each ROI's fMRI timeseries within each patient
 data_fmri_z <- data_fmri |>
   group_by(patient) |>
   mutate(across(starts_with("roi_"), ~ as.numeric(scale(.x)))) |>
   ungroup()
 ```
 
-```{r}
-# Glasso using huge package
-set.seed(seed)
-
-X_50642 <- data_fmri_z |>
-  filter(patient == "50642") |>
-  select(starts_with("roi_")) |>
-  as.matrix()
-
-# Fit the glasso path over a grid of penalties (lambda)
-glasso_path_50642 <- huge(
-  X_50642,
-  method = "glasso",
-  nlambda = 30,
-  lambda.min.ratio = 0.05,
-  verbose = FALSE
-)
-
-# Pick lambda by StARS
-# This selects the optimal penalty parameter (lambda) for the glasso model by producing graphs on 20 subsamples of the data for each lambda value and selecting the lambda which produces the densest graph that meets a stability threshold (stars.thresh = 0.05).
-glasso_50642 <- huge.select(
-  glasso_path_50642,
-  criterion = "stars",
-  stars.thresh = 0.05,
-  rep.num = 20,
-  verbose = FALSE
-)
-
-glasso_50642$opt.lambda # selected penalty
-sum(glasso_50642$refit) / 2 # number of edges
-adj_50642 <- as.matrix(glasso_50642$refit) # 160 x 160 adjacency
-dimnames(adj_50642) <- list(colnames(X_50642), colnames(X_50642))
-```
+Each patient's graph is a Gaussian MRF estimated by the graphical lasso over a path of 30 lambda values. StARS selects the lambda giving the densest graph with edge instability ≤ 0.05, using 20 random subsamples without replacement of size $10\sqrt{n}$ (for $n > 144$ observations) or $0.8n$ (for $n \le 144$), the `huge` defaults.
 
 ```{r}
-# Plot the selected graph
-huge.plot(glasso_50642$refit)
-```
-
-```{r}
+# Glasso path and StARS selection for one patient's fMRI data matrix
 fit_glasso <- function(X) {
-  # Function to fit glasso model for a given patient fMRI data matrix X (observations x ROIs)
-
-  # Fit glasso over a grid of penalties (lambda)
   glasso_path <- huge(
     X,
     method = "glasso",
@@ -127,84 +89,596 @@ fit_glasso <- function(X) {
     lambda.min.ratio = 0.05,
     verbose = FALSE
   )
-
-  # Pick lambda by StARS
-  # This selects the optimal penalty parameter (lambda) for the glasso model by producing graphs on 20 subsamples of the data for each lambda value and selecting the lambda which produces the densest graph that meets a stability threshold of 0.05.
-  glasso <- huge.select(
+  huge.select(
     glasso_path,
     criterion = "stars",
     stars.thresh = 0.05,
     rep.num = 20,
     verbose = FALSE
   )
-
-  return(glasso)
 }
 
-models_glasso <- list()
+# Fit glasso for each patient and store in a list
+mrfs_glasso <- list()
 
-# Fit glasso model for each patient and store in a list
 for (patient_id in unique(data_fmri_z$patient)) {
   X_patient <- data_fmri_z |>
     filter(patient == patient_id) |>
     select(starts_with("roi_")) |>
     as.matrix()
 
-  glasso_patient <- fit_glasso(X_patient)
-  models_glasso[[patient_id]] <- glasso_patient
+  mrfs_glasso[[patient_id]] <- fit_glasso(X_patient)
 }
 ```
 
 ```{r}
-# Divide the models into cases and controls
-models_glasso_cases <- models_glasso[unique(data_phenotype$patient[
-  data_phenotype$dx_group == "case"
-])]
-models_glasso_controls <- models_glasso[unique(data_phenotype$patient[
-  data_phenotype$dx_group == "control"
-])]
+# Lambda, number of edges and density of each patient's graph at the lambda given by index
+glasso_stats <- function(index) {
+  imap(mrfs_glasso, function(fit, patient_id) {
+    i <- index[[patient_id]]
+    tibble(
+      patient = patient_id,
+      observations = nrow(fit$data),
+      lambda = fit$lambda[i],
+      n_edges = sum(fit$path[[i]]) / 2,
+      density = fit$sparsity[i]
+    )
+  }) |>
+    list_rbind() |>
+    left_join(select(data_phenotype, patient, dx_group), by = "patient")
+}
 
-# Create consensus graphs for cases and controls by averaging the adjacency matrices across patients in each group and thresholding at 0.5 to create a binary adjacency matrix.
-model_case_glasso <- reduce(
-  lapply(models_glasso_cases, function(x) x$refit),
-  `+`
-)
-model_control_glasso <- reduce(
-  lapply(models_glasso_controls, function(x) x$refit),
-  `+`
-)
-
-freq_case <- model_case_glasso / length(models_glasso_cases)
-freq_control <- model_control_glasso / length(models_glasso_controls)
-
-consensus_case <- ifelse(freq_case > 0.5, 1, 0)
-consensus_control <- ifelse(freq_control > 0.5, 1, 0)
+# StARS lambda for each patient
+stars_index <- map_int(mrfs_glasso, ~ .x$opt.index)
+glasso_data_stars <- glasso_stats(stars_index)
 ```
 
 ```{r}
-X_case <- data_fmri_z |>
-  left_join(select(data_phenotype, patient, dx_group), by = "patient") |>
-  #filter(dx_group == "case") |>
-  filter(patient == "50642") |>
-  select(starts_with("roi_")) |>
-  as.matrix()
+# Observations vs number of edges for StARS graphs
+glasso_stat_plot_observations <- glasso_data_stars |>
+  ggplot(aes(x = observations, y = n_edges)) +
+  geom_point(size = 1.5, color = model_colors[["Glasso (StARS)"]]) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1.5, color = "black") +
+  theme_bw() +
+  labs(
+    title = "Stable Edges vs Observations (Glasso StARS)",
+    x = "Number of patient observations",
+    y = "Number of stable edges"
+  )
 
-suff_case <- list(C = cor(X_case), n = nrow(X_case))
+glasso_stat_plot_observations
+```
 
-pc_case <- pc(
-  suffStat = suff_case,
-  indepTest = gaussCItest,
-  alpha = 0.01,
-  labels = colnames(X_case),
-  skel.method = "stable.fast"
+The number of stable edges under StARS varies across patients, so a second set of graphs is taken at a fixed density: for each patient, the lambda whose density is closest to the mean StARS density.
+
+```{r}
+# Fixed density lambda for each patient
+target_density <- mean(glasso_data_stars$density)
+density_index <- map_int(
+  mrfs_glasso,
+  ~ which.min(abs(.x$sparsity - target_density))
+)
+glasso_data_density <- glasso_stats(density_index)
+
+# One row per patient per lambda rule
+glasso_data <- bind_rows(
+  "Glasso (StARS)" = glasso_data_stars,
+  "Glasso (fixed density)" = glasso_data_density,
+  .id = "model"
+) |>
+  mutate(model = factor(model, levels = names(model_colors)[1:2]))
+```
+
+```{r}
+# Number of edges by diagnosis group for StARS and fixed density graphs
+glasso_stat_plot_edges <- glasso_data |>
+  ggplot(aes(x = dx_group, y = n_edges, fill = model)) +
+  stat_boxplot(
+    geom = "errorbar",
+    width = 0.3,
+    linewidth = 1,
+    position = position_dodge(0.6)
+  ) +
+  geom_boxplot(width = 0.5, linewidth = 1, position = position_dodge(0.6)) +
+  scale_fill_manual(values = model_colors, name = "Model") +
+  theme_bw() +
+  labs(
+    title = "Number of Edges by Diagnosis Group",
+    x = "Diagnosis group",
+    y = "Number of edges"
+  )
+
+glasso_stat_plot_edges
+```
+
+
+## Features
+
+Edge strengths from each patient's graph are used as features in an elastic net logistic regression. Three feature sets are compared: glasso partial correlations at each patient's own StARS lambda, glasso partial correlations at the fixed density lambda, and plain Pearson correlations as a baseline. The response is the ASD diagnosis group (case/control).
+
+```{r}
+roi_names <- grep("^roi_", names(data_fmri_z), value = TRUE)
+
+# Glasso: partial correlation matrix for each patient at the lambda given by index
+glasso_pcor <- function(index) {
+  imap(mrfs_glasso, function(fit, patient_id) {
+    icov_matrix <- as.matrix(fit$icov[[index[[patient_id]]]])
+    pcor_matrix <- -cov2cor(icov_matrix)
+    diag(pcor_matrix) <- 1
+    dimnames(pcor_matrix) <- list(roi_names, roi_names)
+    pcor_matrix
+  })
+}
+
+pcor_stars <- glasso_pcor(stars_index)
+pcor_density <- glasso_pcor(density_index)
+
+# Baseline: Pearson correlation matrix for each patient
+cor_patients <- map(mrfs_glasso, function(fit) {
+  cor_matrix <- cor(fit$data)
+  dimnames(cor_matrix) <- list(roi_names, roi_names)
+  cor_matrix
+})
+```
+
+```{r}
+# Convert a list of patient matrices to one row per patient and one column per edge
+# Each pair appears twice (a-b and b-a) and the diagonal is a region with itself: keep each pair once
+edge_data <- function(matrices) {
+  imap(matrices, function(m, patient_id) {
+    as_tibble(m, rownames = "roi_a") |>
+      pivot_longer(-roi_a, names_to = "roi_b", values_to = "value") |>
+      mutate(patient = patient_id)
+  }) |>
+    list_rbind() |>
+    filter(match(roi_a, roi_names) < match(roi_b, roi_names)) |>
+    mutate(edge = paste(roi_a, roi_b, sep = "---")) |>
+    select(patient, edge, value) |>
+    pivot_wider(names_from = edge, values_from = value) |>
+    left_join(select(data_phenotype, patient, dx_group), by = "patient") |>
+    relocate(patient, dx_group)
+}
+
+data_edges_stars <- edge_data(pcor_stars)
+data_edges_density <- edge_data(pcor_density)
+data_edges_cor <- edge_data(cor_patients)
+```
+
+## Model Training
+
+With only 27 patients, a separate test set was excluded in order to have the most training data available. All three models are tuned and evaluated with repeated stratified 5-fold cross-validation (10 repeats) on identical splits.
+
+```{r}
+# Matrix input for caret (case is the first level so sensitivity refers to cases)
+x_stars <- data_edges_stars |> select(contains("---")) |> as.matrix()
+x_density <- data_edges_density |> select(contains("---")) |> as.matrix()
+x_cor <- data_edges_cor |> select(contains("---")) |> as.matrix()
+y <- fct_relevel(data_edges_stars$dx_group, "case")
+```
+
+```{r}
+# Shared repeated CV indices ensure all models are evaluated on identical splits
+set.seed(seed)
+cv_folds <- createMultiFolds(y, k = 5, times = 10)
+
+ctrl <- trainControl(
+  method = "repeatedcv",
+  index = cv_folds,
+  selectionFunction = "best",
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
 )
 ```
 
-## Save outputs
+The lambda grid for each alpha is glmnet's own lambda path on the full data, minus the first value. The first value was excluded because it is the smallest lambda at which every coefficient is zero, meaning the model is empty. Therefore, every model in the grid is forced to use at least one edge.
 
 ```{r}
-# saveRDS(object, here("output/models/name.rds"))
-# ggsave(here("output/figures/name.pdf"), plot, width = 6, height = 4)
+# Elastic net grid: glmnet lambda path for each alpha, minus the value which produces the empty model
+alphas <- seq(0, 1, 0.1)
+
+enet_lambda_grid <- function(x) {
+  map(alphas, function(a) {
+    path <- glmnet(
+      x,
+      y,
+      alpha = a,
+      family = "binomial",
+      nlambda = 101,
+      lambda.min.ratio = 0.001
+    )
+    data.frame(alpha = a, lambda = path$lambda[-1])
+  }) |>
+    list_rbind()
+}
+
+enet_grid_stars <- enet_lambda_grid(x_stars)
+enet_grid_density <- enet_lambda_grid(x_density)
+enet_grid_cor <- enet_lambda_grid(x_cor)
+```
+
+```{r}
+# Elastic net logistic regression tuned by AUC on the shared CV folds
+train_enet <- function(x, grid) {
+  set.seed(seed)
+  train(
+    x = x,
+    y = y,
+    method = "glmnet",
+    family = "binomial",
+    metric = "ROC",
+    tuneGrid = grid,
+    trControl = ctrl
+  )
+}
+```
+
+### Elastic Net: glasso partial correlations (StARS)
+
+```{r}
+enet_stars_fit <- train_enet(x_stars, enet_grid_stars)
+
+enet_stars_fit$bestTune
+```
+
+### Elastic Net: glasso partial correlations (fixed density)
+
+```{r}
+enet_density_fit <- train_enet(x_density, enet_grid_density)
+
+enet_density_fit$bestTune
+```
+
+### Elastic Net: Pearson correlations (baseline)
+
+```{r}
+enet_cor_fit <- train_enet(x_cor, enet_grid_cor)
+
+enet_cor_fit$bestTune
+```
+
+### Tuning plot (caret)
+
+```{r}
+# All fitted models in one named list, in plotting order
+enet_fits <- list(
+  "Glasso (StARS)" = enet_stars_fit,
+  "Glasso (fixed density)" = enet_density_fit,
+  "Correlation" = enet_cor_fit
+)
+
+# Tuning results and selected parameters for all caret models
+enet_results_caret <- map(enet_fits, ~ .x$results) |>
+  list_rbind(names_to = "model") |>
+  mutate(model = factor(model, levels = names(enet_fits)))
+
+enet_best_caret <- map(enet_fits, ~ .x$bestTune) |>
+  list_rbind(names_to = "model") |>
+  mutate(model = factor(model, levels = names(enet_fits))) |>
+  left_join(enet_results_caret, by = c("model", "alpha", "lambda"))
+```
+
+```{r}
+# Tuning plot using caret results
+p_enet_caret <- ggplot(
+  enet_results_caret,
+  aes(x = lambda, y = ROC, color = as.factor(alpha))
+) +
+  geom_line() +
+  geom_point(shape = 1) +
+  geom_point(data = enet_best_caret, shape = 5, size = 5, color = "black") +
+  facet_wrap(~model) +
+  scale_x_log10() +
+  scale_color_brewer(palette = "Spectral", name = "Alpha") +
+  theme_bw() +
+  labs(
+    title = "Elastic Net: Tuning (caret)",
+    x = "Lambda",
+    y = "AUC (Cross-Validation)"
+  )
+
+p_enet_caret
+```
+
+### Tuning plot (cv.glmnet)
+
+As a check on the caret results, the tuning curves are recomputed with `cv.glmnet` on the same CV folds and lambda grid. AUC is computed within each held-out fold and averaged over all folds and repeats, matching caret. Both methods give nearly identical curves and select the same tuning parameters, so the flat stretches in the curves are real rather than a caret artifact: at small alpha (ridge-like), increasing lambda shrinks all coefficients together, which barely changes how patients are ranked and so barely changes AUC. This version is used for the report figure; the caret models are used for all later comparisons.
+
+```{r}
+# glmnet inputs: numeric outcome (case = 1) and one fold ID vector per CV repeat from cv_folds
+y_glmnet <- ifelse(y == "case", 1, 0)
+
+fold_ids <- map(1:10, function(r) {
+  rep_folds <- cv_folds[str_detect(names(cv_folds), sprintf("Rep%02d$", r))]
+  fold_id <- integer(length(y))
+  for (k in seq_along(rep_folds)) {
+    fold_id[-rep_folds[[k]]] <- k
+  }
+  fold_id
+})
+
+# AUC from ranks (Mann-Whitney), case = positive class
+auc_rank <- function(prob, obs) {
+  ranks <- rank(prob)
+  n_case <- sum(obs == 1)
+  n_control <- sum(obs == 0)
+  (sum(ranks[obs == 1]) - n_case * (n_case + 1) / 2) / (n_case * n_control)
+}
+```
+
+```{r}
+# Mean CV AUC over all folds and repeats for each alpha and lambda
+# keep = TRUE stores the held-out predictions, which are used to compute AUC within each fold
+enet_tuning <- function(x, grid) {
+  map(alphas, function(a) {
+    lambdas <- grid$lambda[grid$alpha == a]
+    map(fold_ids, function(fold_id) {
+      fit <- cv.glmnet(
+        x,
+        y_glmnet,
+        alpha = a,
+        lambda = lambdas,
+        family = "binomial",
+        type.measure = "deviance",
+        foldid = fold_id,
+        keep = TRUE
+      )
+      map(unique(fold_id), function(k) {
+        in_fold <- fold_id == k
+        preds <- fit$fit.preval[in_fold, , drop = FALSE]
+        tibble(
+          alpha = a,
+          lambda = fit$lambda,
+          AUC = apply(preds, 2, auc_rank, obs = y_glmnet[in_fold])
+        )
+      }) |>
+        list_rbind()
+    }) |>
+      list_rbind()
+  }) |>
+    list_rbind() |>
+    group_by(alpha, lambda) |>
+    summarise(AUC = mean(AUC), .groups = "drop")
+}
+
+enet_stars_glmnet <- enet_tuning(x_stars, enet_grid_stars)
+enet_density_glmnet <- enet_tuning(x_density, enet_grid_density)
+enet_cor_glmnet <- enet_tuning(x_cor, enet_grid_cor)
+```
+
+```{r}
+# Tuning results and selected parameters for all models
+enet_results <- bind_rows(
+  "Glasso (StARS)" = enet_stars_glmnet,
+  "Glasso (fixed density)" = enet_density_glmnet,
+  "Correlation" = enet_cor_glmnet,
+  .id = "model"
+) |>
+  mutate(model = factor(model, levels = names(enet_fits)))
+
+# When AUC is tied, larger lambda (simpler model) selected to match caret result
+enet_best_glmnet <- enet_results |>
+  group_by(model) |>
+  arrange(desc(AUC), desc(lambda), .by_group = TRUE) |>
+  slice(1) |>
+  ungroup()
+
+enet_best_glmnet
+```
+
+```{r}
+# Tuning plot using cv.glmnet results
+p_enet <- ggplot(
+  enet_results,
+  aes(x = lambda, y = AUC, color = as.factor(alpha))
+) +
+  geom_line() +
+  geom_point(shape = 1) +
+  geom_point(data = enet_best_glmnet, shape = 5, size = 5, color = "black") +
+  facet_wrap(~model) +
+  scale_x_log10() +
+  scale_color_brewer(palette = "Spectral", name = "Alpha") +
+  theme_bw() +
+  labs(
+    title = "Elastic Net: Tuning",
+    x = "Lambda",
+    y = "AUC (Cross-Validation)"
+  )
+
+p_enet
+```
+
+## Model Comparison
+
+```{r}
+# Paired resampling comparison
+resamps <- resamples(enet_fits)
+
+summary(resamps)
+
+# Mean CV AUC for each model
+cv_stats <- summary(resamps)$statistics
+
+results_table <- tibble(
+  Model = names(cv_stats$ROC[, "Mean"]),
+  CV_AUC = cv_stats$ROC[, "Mean"]
+)
+
+knitr::kable(
+  results_table,
+  digits = 3,
+  col.names = c("Model", "CV AUC"),
+  caption = "Cross-validated performance of the elastic net models"
+)
+```
+
+```{r}
+# Boxplot of CV AUC across folds for each model
+resamp_df <- resamps$values |>
+  pivot_longer(-Resample, names_to = c("model", "metric"), names_sep = "~") |>
+  filter(metric == "ROC") |>
+  mutate(model = factor(model, levels = rev(names(enet_fits))))
+
+p_resamp <- ggplot(resamp_df, aes(x = model, y = value, fill = model)) +
+  stat_boxplot(geom = "errorbar", linetype = 1, width = 0.3, linewidth = 1) +
+  geom_boxplot(width = 0.5, linewidth = 1, show.legend = FALSE) +
+  scale_fill_manual(values = model_colors) +
+  coord_flip() +
+  theme_bw() +
+  labs(
+    x = NULL,
+    y = "AUC (Cross-Validation)",
+    title = "Model Comparison: CV AUC"
+  )
+
+p_resamp
+```
+
+```{r}
+# ROC curves from held-out CV predictions at the selected tuning parameters
+roc_df <- imap(enet_fits, function(fit, model_name) {
+  roc_fit <- roc(
+    fit$pred$obs,
+    fit$pred$case,
+    levels = c("control", "case"),
+    direction = "<",
+    quiet = TRUE
+  )
+  tibble(
+    model = model_name,
+    sens = roc_fit$sensitivities,
+    spec = roc_fit$specificities
+  )
+}) |>
+  list_rbind() |>
+  mutate(model = factor(model, levels = names(enet_fits))) |>
+  arrange(model, 1 - spec, sens)
+
+p_roc <- ggplot(roc_df, aes(x = 1 - spec, y = sens, color = model)) +
+  geom_path(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey") +
+  scale_color_manual(values = model_colors, name = "Model") +
+  theme_bw() +
+  labs(
+    title = "ROC Curves (Cross-Validation Predictions)",
+    x = "1 - Specificity",
+    y = "Sensitivity"
+  )
+
+p_roc
+```
+
+## Results: Selected Edges
+
+```{r}
+# Non-zero coefficients at the selected lambda, with ROI labels
+enet_coefs <- function(fit) {
+  coef(fit$finalModel, s = fit$bestTune$lambda) |>
+    as.matrix() |>
+    as_tibble(rownames = "edge") |>
+    set_names(c("edge", "coefficient")) |>
+    filter(edge != "(Intercept)", coefficient != 0) |>
+    separate_wider_delim(
+      edge,
+      delim = "---",
+      names = c("roi_a", "roi_b"),
+      cols_remove = FALSE
+    ) |>
+    left_join(
+      rename(data_labels, roi_a = roi, label_a = label),
+      by = "roi_a"
+    ) |>
+    left_join(
+      rename(data_labels, roi_b = roi, label_b = label),
+      by = "roi_b"
+    ) |>
+    arrange(desc(abs(coefficient)))
+}
+
+enet_stars_coefs <- enet_coefs(enet_stars_fit)
+enet_density_coefs <- enet_coefs(enet_density_fit)
+enet_cor_coefs <- enet_coefs(enet_cor_fit)
+
+knitr::kable(
+  head(enet_stars_coefs, 10),
+  digits = 4,
+  caption = "Top glasso StARS edges selected by the elastic net"
+)
+```
+
+## Save Results for Report
+
+```{r}
+ggsave(
+  here("output/figures/glasso_observations.png"),
+  glasso_stat_plot_observations,
+  width = 6,
+  height = 4,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/glasso_edges.png"),
+  glasso_stat_plot_edges,
+  width = 6,
+  height = 4,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/enet_tuning.png"),
+  p_enet,
+  width = 12,
+  height = 5,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/enet_tuning_caret.png"),
+  p_enet_caret,
+  width = 12,
+  height = 5,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/enet_resamp.png"),
+  p_resamp,
+  width = 6,
+  height = 4,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/enet_roc.png"),
+  p_roc,
+  width = 6,
+  height = 5,
+  dpi = 300
+)
+
+save(
+  # Tables
+  tbl1,
+  results_table,
+  enet_stars_coefs,
+  enet_density_coefs,
+  enet_cor_coefs,
+  enet_results,
+  enet_best_glmnet,
+  # Figures
+  glasso_stat_plot_observations,
+  glasso_stat_plot_edges,
+  p_enet,
+  p_enet_caret,
+  p_resamp,
+  p_roc,
+  # Model objects
+  enet_stars_fit,
+  enet_density_fit,
+  enet_cor_fit,
+  # Data
+  glasso_data,
+  data_edges_stars,
+  data_edges_density,
+  data_edges_cor,
+  file = here("output/models/project_results.RData")
+)
 ```
 
 ## Session info
