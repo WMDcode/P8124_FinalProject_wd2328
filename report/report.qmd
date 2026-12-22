@@ -1,5 +1,5 @@
 ---
-title: "Incorporation of Graphical Models Can Improve Classification of ASD Diagnosis from Resting-State fMRI Data"
+title: "Incorporation of Graphical Models May Improve Classification of ASD Diagnosis from Resting-State fMRI Data"
 subtitle: "Final Project for P8124: Graphical Models for Complex Health Data"
 author: "William Donovan"
 format:
@@ -13,11 +13,9 @@ format:
         \usepackage{booktabs}
         \usepackage{makecell}
         \usepackage{float}
+        \usepackage{adjustbox}
         \floatplacement{table}{H}
         \floatplacement{figure}{H}
-    # Once you have the course LaTeX template, point to it here, e.g.:
-    # template-partials: [template/before-body.tex]
-    # include-in-header: template/preamble.tex
 bibliography: references.bib
 execute:
   echo: false
@@ -29,7 +27,9 @@ execute:
 library(tidyverse)
 library(here)
 
-# Read saved results only; models are fit in analysis.qmd
+# Report formatting
+
+# Load/read saved results only. Models are fit in analysis.qmd
 load(here("output/models/project_results.RData"))
 
 # Insert a saved LaTeX table with a Quarto label (tbl-...) and optional smaller font
@@ -47,8 +47,24 @@ include_tex_table <- function(file, label, caption = NULL, small = FALSE) {
   }
   tex <- str_replace(tex, "^\\\\begin\\{table\\}$", "\\\\begin{table}[H]")
   if (small) {
-    tex <- str_replace(tex, "^\\\\centering$", "\\\\centering\\\\small")
+    # smaller font and less padding between columns so wide tables fit the margins
+    tex <- str_replace(
+      tex,
+      "^\\\\centering$",
+      "\\\\centering\\\\small\\\\setlength{\\\\tabcolsep}{4pt}"
+    )
   }
+  # shrink a table to the text width only if it is wider than the margins
+  tex <- str_replace(
+    tex,
+    "^(\\\\begin\\{tabular\\}.*)$",
+    "\\\\begin{adjustbox}{max width=\\\\linewidth}\n\\1"
+  )
+  tex <- str_replace(
+    tex,
+    "^\\\\end\\{tabular\\}$",
+    "\\\\end{tabular}\n\\\\end{adjustbox}"
+  )
   tex <- str_replace(
     tex,
     "^\\\\end\\{table\\}$",
@@ -60,68 +76,65 @@ include_tex_table <- function(file, label, caption = NULL, small = FALSE) {
 
 # Introduction
 
-Autism spectrum disorder (ASD) is a neurodevelopmental disorder characterized by deficits in social communication and interaction. There has been some recent concern that the prevalence of Autism cases has gone up over time, with the CDC reporting about 1 in 150 children in 2000 and 1 in 36 children in 2023. While the causes of Autism are still somewhat unclear, there is evidence that there are differences in brain connectivity between individuals with and without ASD.
+Autism spectrum disorder (ASD) is a neurodevelopmental disorder characterized by deficits in social communication and interaction. There has been some recent concern that the prevalence of autism cases has gone up over time, with the CDC reporting about 1 in 150 children in 2000 and 1 in 31 children in 2022 [@cdc2025]. While the causes of autism are still somewhat unclear, there is evidence that there are differences in brain connectivity between individuals with and without ASD.
 
-Current diagnosis of Autism includes multiple social and behavioral tests performed by specialists, and this can be time-consuming. There is growing support for the use of resting-state functional MRI (fMRI) data to aid in ASD diagnosis since this could help with early detection and intervention which is important in improving patient outcomes. However, analyzing fMRI data presents challenges, as it is high-dimensional and can be noisy.
+Current diagnosis of autism includes multiple social and behavioral tests performed by specialists, and this can be time-consuming. There is growing support for the use of resting-state functional MRI (fMRI) data to aid in ASD diagnosis, since this could help with early detection and intervention, which is important in improving patient outcomes. However, analyzing fMRI data presents challenges, as it is high-dimensional and can be noisy.
 
-In this study, we incorporate graphical models, in the form of brain region connectivity maps, into the analysis of resting-state fMRI data to investigate the potential for improving classification of ASD diagnosis. Two variations of models are compared against a non-graphical baseline model and the performance of each is evaluated using cross-validation.
+In this study, we incorporate graphical models, in the form of brain region connectivity maps, into the analysis of resting-state fMRI data to investigate the potential for improving classification of ASD diagnosis. Two variations of models are compared against a non-graphical baseline model, and the performance of each is evaluated using cross-validation.
 
 # Data
 
-The data used in this study comes from the Autism Brain Imaging Data Exchange (ABIDE I), specifically from the Carnegie Mellon University dataset, which is a publicly available dataset of resting-state fMRI data from individuals with and without ASD. The dataset includes 27 patients consisting of 14 cases and 13 controls. The patients include 21 males and 6 females, and range from ages 19 to 40. Characteristics of each diagnosis group can be seen in @tbl-table1. 
+The data used in this study come from the Autism Brain Imaging Data Exchange (ABIDE I) [@dimartino2014], specifically from the Carnegie Mellon University dataset, which is a publicly available dataset of resting-state fMRI data from individuals with and without ASD. The dataset includes 27 patients consisting of 14 cases and 13 controls. The patients include 21 males and 6 females, and range from ages 19 to 40. Characteristics of each diagnosis group can be seen in @tbl-table1. 
 
-fMRI measures brain activity indirectly through changes in blood oxygenation. The signal is recorded for each voxel, a small 3 × 3 × 3 mm cube of brain tissue. The data were preprocessed with the NeuroImaging Analysis Kit (NIAK) pipeline. Voxels were then grouped into 160 regions of interest (ROIs) from the Dosenbach atlas, and their signals were averaged to give one time series per ROI. Signal is measure for 2 seconds, and each patient has between 150 and 300 time points. The data were then standardized to have mean 0 and standard deviation 1 for each ROI.
+fMRI measures brain activity indirectly through changes in blood oxygenation. The signal is recorded for each voxel, a small 3 × 3 × 3 mm cube of brain tissue. The data were preprocessed with the NeuroImaging Analysis Kit (NIAK) pipeline [@bellec2011]. Voxels were then grouped into 160 regions of interest (ROIs) from the Dosenbach atlas [@dosenbach2010], and their signals were averaged to give one time series per ROI. Signal is measured every 2 seconds, and each patient has between 102 and 320 time points. The data were then standardized to have mean 0 and standard deviation 1 for each ROI within each patient.
 
 # Methods
 
 ## Graph Estimation
 
-Each patient's normalized fMRI data was used to estimate a graphical model of brain connectivity, or brain region map, using the graphical lasso (glasso) method. The glasso assumes gaussian data and estimates a sparce inverse covariance matrix (precision matrix). This can be interpreted as a graph (specifically a Gaussian MRF) of conditional dependencies between the ROIs, where each ROI is a node, and edges are drawn between nodes that are conditionally dependent given the other nodes. The edges represent partial correlations between ROIs.
+Each patient's normalized fMRI data were used to estimate a graphical model of brain connectivity, or brain region map, using the graphical lasso (glasso) method [@friedman2008]. The glasso assumes Gaussian data and estimates a sparse inverse covariance matrix (precision matrix). This can be interpreted as a graph (specifically a Gaussian MRF) of conditional dependencies between the ROIs, where each ROI is a node, and edges are drawn between nodes that are conditionally dependent given the other nodes. The edges represent partial correlations between ROIs.
 
-Glasso has a sparcity parameter $\lambda$, much like the regularization parameter in lasso regression, which controls the sparsity of the estimated graph. It does this by penalizing off-diagonal entries in the precision matrix, essentially shrinking weak partial correlations to zero and removing the edges from the graph. This leads to more or less sparcity (density) in the graph. 
+Glasso has a sparsity parameter $\lambda$, much like the regularization parameter in lasso regression, which controls the sparsity of the estimated graph. It does this by penalizing off-diagonal entries in the precision matrix, essentially shrinking weak partial correlations to zero and removing the edges from the graph. This leads to more or less sparsity (lower or higher density) in the graph.
 
-Estimating a graph can be unreliable due to the instability of edges, especially with few observations. To mitigate this instability, a stability selection method called StARS (Stability Approach to Regularization Selection), developed by Liu et al. (2010), was used to select the optimal $\lambda$ for each patient. Graphs were estimated using 20 subsamples from each patient and fit on 30 log-spaced $\lambda$ values from $\lambda_{max}$ (the smallest $\lambda$ yielding an empty graph) down to 0.05 $\lambda_{max}$. The instability of an edge in a patient's graph is calculated as the proportion of subsamples in which that edge appears. An instability threshold of 0.05 was used to select the optimal $\lambda$ for each patient, which results in a graph where the average instability of all edges is below 0.05.
+Estimating a graph can be unreliable due to the instability of edges, especially with few observations. To mitigate this instability, a stability selection method called StARS (Stability Approach to Regularization Selection), developed by @liu2010, was used to select the optimal $\lambda$ for each patient, using the `huge` R package [@zhao2012]. Graphs were estimated using 20 subsamples from each patient and fit on 30 log-spaced $\lambda$ values from $\lambda_{max}$ (the smallest $\lambda$ yielding an empty graph) down to 0.05 $\lambda_{max}$. The instability of an edge in a patient's graph is calculated as $2\theta(1-\theta)$, where $\theta$ is the proportion of subsamples in which that edge appears. An instability threshold of 0.05 was used to select the optimal $\lambda$ for each patient, which results in the densest graph where the average instability over all possible edges is below 0.05.
 
-Since the number of observations (time points) varies between patients, the final graphs for each patient also vary in density (@fig-observations). This motivated the use of a second set of patient graphs where the edge density was fixed to the mean density of the StARS graphs, in hopes of increasing comparability between patients and eliminating bias due to varying observations. This was accomplished by selecting a $\lambda$ resulting in a graph closest to the target density. The two approaches to graph estimation are shown in @fig-instability. Patient graph edge number distributions also varied heavily between cases and controls. This was fixed with the fixed density graphs (@fig-edges).
+Since the number of observations (time points) varies between patients, the final graphs for each patient also vary in density (@fig-glasso-stats-1). This motivated the use of a second set of patient graphs where the edge density was fixed to the mean density of the StARS graphs, in hopes of increasing comparability between patients and eliminating bias due to varying observations. This was accomplished by selecting a $\lambda$ resulting in a graph closest to the target density. The two approaches to graph estimation are shown in @fig-instability. Patient graph edge number distributions also varied heavily between cases and controls. This was largely fixed with the fixed density graphs (@fig-glasso-stats-2).
 
 ## Model Training
 
-Edge strengths from each patient's graph were used as features to train an elastic net logistic regression. Three feature sets are compared: glasso partial correlations at each patient's own StARS $\lambda$, glasso partial correlations at the fixed density $\lambda$, and plain Pearson correlations, where features are marginal correlations between ROIs, as a baseline. The response is the ASD diagnosis group (case/control).
+Edge strengths from each patient's graph were used as features to train an elastic net logistic regression [@zou2005]. Three feature sets are compared: glasso partial correlations at each patient's own StARS $\lambda$, glasso partial correlations at the fixed density $\lambda$, and plain Pearson correlations, where features are marginal correlations between ROIs, as a baseline. The response is the ASD diagnosis group (case/control).
 
-With only 27 patients in the dataset, a separate test set was excluded in order to have the most training data available. All three models were tuned and evaluated with repeated stratified 5-fold cross-validation (10 repeats) on identical splits.
+With only 27 patients in the dataset, a separate test set was not held out in order to have the most training data available. All three models were tuned and evaluated with repeated stratified 5-fold cross-validation (10 repeats) on identical splits, using the `caret` R package [@kuhn2008].
 
-Elastic net logistic regression was fit to each of the three feature sets. For each mixing parameter $\alpha \in \{0, 0.1, …, 1\}$, $\lambda$ was tuned over `glmnet`'s default path of 100 log-spaced values from $\lambda_{max}$ down to 0.001 $\lambda_{max}$, excluding $\lambda_{max}$ itself since this produces an empty model. Tuning parameters are selected to maximize cross-validation AUC (@fig-tuning). Selected parameters are found in @tbl-results.
+Elastic net logistic regression was fit to each of the three feature sets. For each mixing parameter $\alpha \in \{0, 0.1, …, 1\}$, $\lambda$ was tuned over a `glmnet` [@friedman2010] path of 100 log-spaced values from $\lambda_{max}$ down to 0.001 $\lambda_{max}$, excluding $\lambda_{max}$ itself since this produces an empty model. Tuning parameters are selected to maximize cross-validation AUC (@fig-tuning). Selected parameters are found in @tbl-results.
+
+All analyses were performed in R version 4.6.2 [@rcore2026], using the `huge` (2.0.1), `glmnet` (5.2), and `caret` (7.1.0) packages. A random seed of 2328 was set for StARS subsampling and cross-validation splits.
 
 # Results
 
 ## Model Performance
 
-Of the three feature set models, the StARS glasso model was the clear winner based on CV-AUC. Mean CV-AUC for the three models was: 0.793 (StARS), 0.611 (fixed density), and 0.431 (Baseline) (@tbl-results). The selected StARS model used 44 edges ($\alpha = 0.4$), the fixed density model used 12 edges ($\alpha = 0.1$), and the baseline model was a ridge model ($\alpha = 0$) which kept all 12,720 correlations as features. Sensitivity was notably higher than specificity in all models. Distributions for CV-AUC (@fig-performance-1) were large and overlapping, but overall, StARS provided the stronger feature set. ROC curves from cross-validation predictions are shown in @fig-performance-2.
+Of the three feature set models, the StARS glasso model performed best based on CV-AUC. Mean CV-AUC for the three models was: 0.793 (StARS), 0.611 (fixed density), and 0.431 (baseline) (@tbl-results). The selected StARS model used 44 edges ($\alpha = 0.4$), the fixed density model used 12 edges ($\alpha = 0.1$), and the baseline model was a ridge model ($\alpha = 0$) which kept all 12,720 correlations as features. Sensitivity was notably higher than specificity in all models. Distributions for CV-AUC (@fig-performance-1) were wide and overlapping, but overall, StARS provided the stronger feature set. ROC curves from cross-validation predictions are shown in @fig-performance-2.
 
 ## Key Predictive Edge Connections
 
-Although not accurate enough for clinical diagnosis, the StARS elastic net model was selected as the best classification model and a clear improvement over a non-graphical baseline. The most predictive edges in the selected model contained the occipital and post occipital regions, as well as the temporal regions, but many connective edges in other parts of the brain are included as well. The top ten glasso StARS edges are shown in @tbl-edges.
+Although not accurate enough for clinical diagnosis, the StARS elastic net model was selected as the best classification model and an improvement over a non-graphical baseline. The most predictive edges in the selected model contained the occipital and post occipital regions, as well as the temporal regions, but many connective edges in other parts of the brain are included as well. The top ten glasso StARS edges are shown in @tbl-edges.
 
 # Discussion
 
-The main finding of this study is that graphical models of brain connectivity can improve classification of ASD diagnosis over plain correlations. Both glasso feature sets outperformed the Pearson correlation baseline, and the StARS model reached a CV-AUC of 0.793 using only 44 edges. Partial correlations remove indirect associations between ROIs, leaving fewer, more direct connections as features, which matters with 12,720 possible edges and only 27 patients. Since the data are small and from a single site, future studies should confirm these results in larger cohorts, such as the full multi-site ABIDE dataset.
+The main finding of this study is that graphical models of brain connectivity may improve classification of ASD diagnosis over plain correlations. Both glasso feature sets outperformed the Pearson correlation baseline, and the StARS model reached a CV-AUC of 0.793 using only 44 edges. Partial correlations remove indirect associations between ROIs, leaving fewer, more direct connections as features. Since the dataset is small and from a single site, future studies should confirm these results in larger cohorts, such as the full multi-site ABIDE dataset.
 
-The fixed density graphs were meant to make patients more comparable, since StARS edge counts depended on the number of observations (@fig-observations) and varied between diagnosis groups (@fig-edges). However, they performed worse than StARS (0.611 vs 0.793). A single target density ignores the stability of each patient's graph: it removed stable, possibly important edges from denser graphs and added less stable edges to sparser ones. The idea may still be useful, but preserving each patient's stable edges appears to matter more than equal edge counts.
+The fixed density graphs were meant to make patients more comparable, since StARS edge counts depended on the number of observations (@fig-glasso-stats-1) and varied between diagnosis groups (@fig-glasso-stats-2). However, they performed worse than StARS (0.611 vs 0.793). A single target density ignores the stability of each patient's graph: it removed stable, possibly important edges from denser graphs and added less stable edges to sparser ones. The idea may still be useful, but preserving each patient's stable edges appears to matter more than similar edge counts.
 
-Still, the edge number discrepancy between cases and controls is a concern for the StARS model. Control graphs had more variable edge counts (@fig-edges), and since absent edges are set to zero, the model could partly be classifying patients by how many edges their graphs have rather than which connections differ. This could inflate the StARS AUC.
+However, the edge number discrepancy between cases and controls is still a concern for the StARS model. Control graphs had more variable and often greater edge counts (@fig-glasso-stats-2), and so the model could partly be classifying patients by how many edges their graphs have rather than which connections differ. This could inflate the StARS AUC.
 
-The baseline model had a CV-AUC below 0.5 (0.431) because the empty model was excluded from tuning, forcing every model to use at least one feature. None of the non-empty correlation models beat chance, so a heavily penalized ridge model with all 12,720 correlations was selected. An empty model would have given an AUC of exactly 0.5, so the result below 0.5 reflects noise rather than a reversed signal.
+The baseline model had a CV-AUC below 0.5 (0.431) because the empty model was excluded from tuning, forcing every model to use at least one feature. None of the non-empty correlation models beat chance, so a heavily penalized ridge model with all 12,720 correlations was selected. Although all 12,720 coefficients were technically nonzero, the large penalty ($\lambda \approx 290$) shrank them all nearly to zero, making this close to an intercept-only model. An empty model would have given an AUC of exactly 0.5, so the result below 0.5 reflects noise rather than a reversed signal.
 
-Finally, the reported CV-AUCs are optimistic, since they are the best of roughly 1,100 tuning combinations scored on the same folds used to choose them, with no external test set. External validation, such as other ABIDE sites, and a permutation test with shuffled diagnosis labels would give a better sense of whether a CV-AUC of 0.793 could occur by chance.
+Finally, the reported model performance is optimistic, since the models were tuned on varying combinations of a small dataset and then tested on that same data. External validation, such as using other ABIDE sites, and a permutation test in order to check whether the AUC is better than chance, would be the next steps in a future analysis.
 
-# References {.unnumbered}
-
-::: {#refs}
-:::
+\newpage
 
 # Tables and Figures {.unnumbered}
-
-<!-- Tables: reference in text with @tbl-table1, @tbl-results, @tbl-edges -->
 
 ```{r}
 include_tex_table(
@@ -140,28 +153,28 @@ include_tex_table("results.tex", label = "tbl-results", small = TRUE)
 include_tex_table("top_edges_stars.tex", label = "tbl-edges", small = TRUE)
 ```
 
-<!-- Figures: reference in text with @fig-observations, @fig-edges, @fig-instability, @fig-tuning, @fig-performance -->
+\newpage
 
 ```{r}
-#| label: fig-observations
-#| fig-cap: "Number of stable edges vs number of observations for each patient's StARS graph."
-#| out-width: "60%"
+#| label: fig-glasso-stats
+#| fig-cap: "Glasso graph summaries. (a) Number of stable edges vs number of observations for each patient's StARS graph. (b) Number of edges by diagnosis group for the StARS and fixed density graphs."
+#| fig-subcap:
+#|   - ""
+#|   - ""
+#| layout-ncol: 2
+#| out-width: "100%"
 knitr::include_graphics(here("output/figures/glasso_observations.png"))
-```
-
-```{r}
-#| label: fig-edges
-#| fig-cap: "Number of edges by diagnosis group for the StARS and fixed density graphs."
-#| out-width: "60%"
 knitr::include_graphics(here("output/figures/glasso_edges.png"))
 ```
 
 ```{r}
 #| label: fig-instability
 #| fig-cap: "Graph density vs edge instability along each patient's lambda path. Points mark the lambda selected by StARS (left) and by the fixed density rule (right)."
-#| out-width: "90%"
+#| out-width: "100%"
 knitr::include_graphics(here("output/figures/glasso_instability.png"))
 ```
+
+\newpage
 
 ```{r}
 #| label: fig-tuning
@@ -181,3 +194,10 @@ knitr::include_graphics(here("output/figures/enet_tuning.png"))
 knitr::include_graphics(here("output/figures/enet_resamp.png"))
 knitr::include_graphics(here("output/figures/enet_roc.png"))
 ```
+
+\newpage
+
+# References {.unnumbered}
+
+::: {#refs}
+:::

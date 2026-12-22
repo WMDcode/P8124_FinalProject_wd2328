@@ -695,6 +695,7 @@ enet_coefs <- function(fit) {
       rename(data_labels, roi_b = roi, label_b = label),
       by = "roi_b"
     ) |>
+    mutate(edge = str_remove_all(edge, "_")) |>
     select(edge, label_a, label_b, coefficient) |>
     arrange(desc(abs(coefficient)))
 }
@@ -801,7 +802,7 @@ ggsave(
   here("output/figures/enet_roc.png"),
   p_roc,
   width = 6,
-  height = 5,
+  height = 4,
   dpi = 300
 )
 
