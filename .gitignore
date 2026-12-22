@@ -2,13 +2,13 @@
 .Rhistory
 .RData
 .Ruserdata
+.DS_Store
 
 # Rendered Quarto output (regenerated on render)
-*.html
+analysis.html
 *_files/
 .quarto/
 *.log
-report/*.pdf
 report/*.tex
 
 # Raw data kept local; data/data_clean is committed
