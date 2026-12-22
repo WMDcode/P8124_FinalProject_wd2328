@@ -1,5 +1,6 @@
 ---
-title: "Analysis: models and figures for the report"
+title: "Final Project Analysis"
+subtitle: "P8124 Graphical Models for Complex Health Data"
 author: "William Donovan"
 format: html
 execute:
@@ -32,7 +33,7 @@ set.seed(seed)
 model_colors <- c(
   "Glasso (StARS)" = "steelblue",
   "Glasso (fixed density)" = "firebrick",
-  "Correlation" = "mediumseagreen"
+  "Pearson Correlation" = "mediumseagreen"
 )
 ```
 
@@ -107,12 +108,13 @@ for (patient_id in unique(data_fmri_z$patient)) {
     select(starts_with("roi_")) |>
     as.matrix()
 
+  set.seed(seed)
   mrfs_glasso[[patient_id]] <- fit_glasso(X_patient)
 }
 ```
 
 ```{r}
-# Lambda, number of edges and density of each patient's graph at the lambda given by index
+# Glasso summary statistics for each patient at selected lambda
 glasso_stats <- function(index) {
   imap(mrfs_glasso, function(fit, patient_id) {
     i <- index[[patient_id]]
@@ -149,7 +151,7 @@ glasso_stat_plot_observations <- glasso_data_stars |>
 glasso_stat_plot_observations
 ```
 
-The number of stable edges under StARS varies across patients, so a second set of graphs is taken at a fixed density: for each patient, the lambda whose density is closest to the mean StARS density.
+The number of stable edges under StARS varies across patients. This motivates a second glasso graph for each patient at a fixed density in order to increase comparability between patients. The target density is chosen based on the mean density of the StARS graphs. The fixed density graphs use the lambda which produces the closest density to the target density for each patient.
 
 ```{r}
 # Fixed density lambda for each patient
@@ -167,6 +169,93 @@ glasso_data <- bind_rows(
   .id = "model"
 ) |>
   mutate(model = factor(model, levels = names(model_colors)[1:2]))
+```
+
+```{r}
+# Graph density vs edge instability along each patient's lambda path
+glasso_instability <- imap(mrfs_glasso, function(fit, patient_id) {
+  tibble(
+    patient = patient_id,
+    index = seq_along(fit$lambda),
+    density = fit$sparsity,
+    instability = fit$variability
+  )
+}) |>
+  list_rbind()
+
+glasso_models <- factor(
+  names(model_colors)[1:2],
+  levels = names(model_colors)[1:2]
+)
+
+# Same curves drawn in both panels
+instability_curves <- cross_join(
+  glasso_instability,
+  tibble(model = glasso_models)
+)
+
+# Lambda selected for each patient under each rule
+instability_points <- bind_rows(
+  "Glasso (StARS)" = filter(glasso_instability, index == stars_index[patient]),
+  "Glasso (fixed density)" = filter(
+    glasso_instability,
+    index == density_index[patient]
+  ),
+  .id = "model"
+) |>
+  mutate(model = factor(model, levels = levels(glasso_models)))
+
+# Zoom to the region around the selected points
+x_max <- 3 * max(instability_points$density)
+y_max <- 3 * max(instability_points$instability)
+
+glasso_stat_plot_instability <- ggplot(
+  instability_curves,
+  aes(x = density, y = instability, group = patient, color = model)
+) +
+  geom_line(alpha = 0.6) +
+  geom_point(data = instability_points, size = 2) +
+  # StARS panel: instability threshold
+  geom_hline(
+    data = tibble(model = glasso_models[1]),
+    aes(yintercept = 0.05),
+    linetype = "dashed"
+  ) +
+  geom_text(
+    data = tibble(model = glasso_models[1]),
+    aes(x = 0.1, y = 0.05, label = "Instability threshold = 0.05"),
+    inherit.aes = FALSE,
+    hjust = 0,
+    vjust = -0.5
+  ) +
+  # Fixed density panel: target density
+  geom_vline(
+    data = tibble(model = glasso_models[2]),
+    aes(xintercept = target_density),
+    linetype = "dashed"
+  ) +
+  geom_text(
+    data = tibble(model = glasso_models[2]),
+    aes(
+      x = target_density,
+      y = 0.01,
+      label = sprintf("Target density = %.3f", target_density)
+    ),
+    inherit.aes = FALSE,
+    hjust = -0.05,
+    vjust = 1
+  ) +
+  facet_wrap(~model) +
+  coord_cartesian(xlim = c(0, x_max), ylim = c(0, y_max)) +
+  scale_color_manual(values = model_colors, guide = "none") +
+  theme_bw() +
+  labs(
+    title = "Graph Density vs Edge Instability",
+    x = "Graph density",
+    y = "Edge instability"
+  )
+
+glasso_stat_plot_instability
 ```
 
 ```{r}
@@ -223,7 +312,7 @@ cor_patients <- map(mrfs_glasso, function(fit) {
 
 ```{r}
 # Convert a list of patient matrices to one row per patient and one column per edge
-# Each pair appears twice (a-b and b-a) and the diagonal is a region with itself: keep each pair once
+# Since each edge appears twice (a-b and b-a), the second occurrence is removed along with the diagonal (a-a)
 edge_data <- function(matrices) {
   imap(matrices, function(m, patient_id) {
     as_tibble(m, rownames = "roi_a") |>
@@ -249,7 +338,7 @@ data_edges_cor <- edge_data(cor_patients)
 With only 27 patients, a separate test set was excluded in order to have the most training data available. All three models are tuned and evaluated with repeated stratified 5-fold cross-validation (10 repeats) on identical splits.
 
 ```{r}
-# Matrix input for caret (case is the first level so sensitivity refers to cases)
+# Matrix input for caret
 x_stars <- data_edges_stars |> select(contains("---")) |> as.matrix()
 x_density <- data_edges_density |> select(contains("---")) |> as.matrix()
 x_cor <- data_edges_cor |> select(contains("---")) |> as.matrix()
@@ -344,7 +433,7 @@ enet_cor_fit$bestTune
 enet_fits <- list(
   "Glasso (StARS)" = enet_stars_fit,
   "Glasso (fixed density)" = enet_density_fit,
-  "Correlation" = enet_cor_fit
+  "Pearson Correlation" = enet_cor_fit
 )
 
 # Tuning results and selected parameters for all caret models
@@ -382,7 +471,7 @@ p_enet_caret
 
 ### Tuning plot (cv.glmnet)
 
-As a check on the caret results, the tuning curves are recomputed with `cv.glmnet` on the same CV folds and lambda grid. AUC is computed within each held-out fold and averaged over all folds and repeats, matching caret. Both methods give nearly identical curves and select the same tuning parameters, so the flat stretches in the curves are real rather than a caret artifact: at small alpha (ridge-like), increasing lambda shrinks all coefficients together, which barely changes how patients are ranked and so barely changes AUC. This version is used for the report figure; the caret models are used for all later comparisons.
+The caret tuning plot has flat curve artifacts which are a result of a known bug in the package. In order to produce the correct plot and as a check on the caret results, the tuning curves are recomputed with `cv.glmnet` on the same CV folds and lambda grid. The `cv.glmnet` version is used for the report figure, and the caret models are used for all later comparisons.
 
 ```{r}
 # glmnet inputs: numeric outcome (case = 1) and one fold ID vector per CV repeat from cv_folds
@@ -451,7 +540,7 @@ enet_cor_glmnet <- enet_tuning(x_cor, enet_grid_cor)
 enet_results <- bind_rows(
   "Glasso (StARS)" = enet_stars_glmnet,
   "Glasso (fixed density)" = enet_density_glmnet,
-  "Correlation" = enet_cor_glmnet,
+  "Pearson Correlation" = enet_cor_glmnet,
   .id = "model"
 ) |>
   mutate(model = factor(model, levels = names(enet_fits)))
@@ -496,20 +585,34 @@ resamps <- resamples(enet_fits)
 
 summary(resamps)
 
-# Mean CV AUC for each model
-cv_stats <- summary(resamps)$statistics
+# Selected tuning parameters and CV performance (mean and SD over the 50 resamples) for each model
+results_table <- enet_best_caret |>
+  mutate(
+    n_edges = map_int(enet_fits[as.character(model)], function(fit) {
+      sum(coef(fit$finalModel, s = fit$bestTune$lambda)[-1] != 0)
+    }),
+    auc = sprintf("%.3f (%.3f)", ROC, ROCSD),
+    sens = sprintf("%.3f (%.3f)", Sens, SensSD),
+    spec = sprintf("%.3f (%.3f)", Spec, SpecSD)
+  ) |>
+  select(model, alpha, lambda, n_edges, auc, sens, spec)
 
-results_table <- tibble(
-  Model = names(cv_stats$ROC[, "Mean"]),
-  CV_AUC = cv_stats$ROC[, "Mean"]
-)
-
-knitr::kable(
+results_kable <- knitr::kable(
   results_table,
   digits = 3,
-  col.names = c("Model", "CV AUC"),
-  caption = "Cross-validated performance of the elastic net models"
+  col.names = c(
+    "Model",
+    "Alpha",
+    "Lambda",
+    "Edges selected",
+    "AUC (SD)",
+    "Sensitivity (SD)",
+    "Specificity (SD)"
+  ),
+  caption = "Selected tuning parameters and cross-validated performance of the elastic net models"
 )
+
+results_kable
 ```
 
 ```{r}
@@ -592,6 +695,7 @@ enet_coefs <- function(fit) {
       rename(data_labels, roi_b = roi, label_b = label),
       by = "roi_b"
     ) |>
+    select(edge, label_a, label_b, coefficient) |>
     arrange(desc(abs(coefficient)))
 }
 
@@ -599,14 +703,56 @@ enet_stars_coefs <- enet_coefs(enet_stars_fit)
 enet_density_coefs <- enet_coefs(enet_density_fit)
 enet_cor_coefs <- enet_coefs(enet_cor_fit)
 
-knitr::kable(
+edges_kable <- knitr::kable(
   head(enet_stars_coefs, 10),
   digits = 4,
+  col.names = c("Edge (A-B)", "Label (ROI A)", "Label (ROI B)", "Coefficient"),
   caption = "Top glasso StARS edges selected by the elastic net"
 )
+
+edges_kable
 ```
 
 ## Save Results for Report
+
+```{r}
+# LaTeX tables for the report (booktabs style; add \usepackage{booktabs} to the report preamble)
+dir.create(here("output/tables"), showWarnings = FALSE)
+
+# bold_labels() is removed for LaTeX because it exports as HTML tags; needs \usepackage{makecell} in the report
+tbl1 |>
+  modify_table_styling(columns = label, undo_text_format = "bold") |>
+  as_kable_extra(format = "latex", booktabs = TRUE) |>
+  writeLines(here("output/tables/table1.tex"))
+
+knitr::kable(
+  results_table,
+  format = "latex",
+  booktabs = TRUE,
+  digits = 3,
+  col.names = c(
+    "Model",
+    "Alpha",
+    "Lambda",
+    "Edges selected",
+    "AUC (SD)",
+    "Sensitivity (SD)",
+    "Specificity (SD)"
+  ),
+  caption = "Selected tuning parameters and cross-validated performance of the elastic net models"
+) |>
+  writeLines(here("output/tables/results.tex"))
+
+knitr::kable(
+  head(enet_stars_coefs, 10),
+  format = "latex",
+  booktabs = TRUE,
+  digits = 4,
+  col.names = c("Edge (A-B)", "Label (ROI A)", "Label (ROI B)", "Coefficient"),
+  caption = "Top glasso StARS edges selected by the elastic net"
+) |>
+  writeLines(here("output/tables/top_edges_stars.tex"))
+```
 
 ```{r}
 ggsave(
@@ -620,6 +766,13 @@ ggsave(
   here("output/figures/glasso_edges.png"),
   glasso_stat_plot_edges,
   width = 6,
+  height = 4,
+  dpi = 300
+)
+ggsave(
+  here("output/figures/glasso_instability.png"),
+  glasso_stat_plot_instability,
+  width = 10,
   height = 4,
   dpi = 300
 )
@@ -664,6 +817,7 @@ save(
   # Figures
   glasso_stat_plot_observations,
   glasso_stat_plot_edges,
+  glasso_stat_plot_instability,
   p_enet,
   p_enet_caret,
   p_resamp,
